@@ -65,8 +65,6 @@ on:
     secrets:
       GEMINI_API_KEY:
         required: false
-      ANTHROPIC_API_KEY:
-        required: false
       OPENAI_API_KEY:
         required: false
       VIGIL_REVIEW_TOKEN:
@@ -74,10 +72,19 @@ on:
       VIGIL_CONTEXT_TOKEN:
         required: false
 
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
+# No workflow-level `permissions:` here on purpose. A reusable workflow can only
+# keep or reduce the permissions its caller grants, so declaring them here would
+# make `id-token` impossible to opt into. The caller must grant `contents: read`,
+# `pull-requests: write` and `issues: write` (as before). Anthropic reviews
+# require workload identity federation: callers must grant `id-token: write`
+# and set all four ANTHROPIC_* Actions variables. Other provider keys are
+# unchanged.
+#
+# Job-level caps (#116): `dismiss` and `resolve-addressed` are capped at job
+# level to exactly `contents: read`, `pull-requests: write`, `issues: write`.
+# `review` is intentionally NOT capped and runs with the CALLER's permissions:
+# it may need `id-token: write` for Anthropic workload identity federation,
+# and capping it is an owner decision (see #111/#116).
 
 jobs:
   review:
@@ -95,7 +102,11 @@ jobs:
         (
           github.event_name == 'pull_request' &&
           github.event.pull_request.draft == false &&
-          github.actor != 'dependabot[bot]'
+          github.event.pull_request.user.login != 'dependabot[bot]'
+        ) || (
+          github.event_name == 'pull_request_target' &&
+          github.event.pull_request.draft == false &&
+          github.event.pull_request.user.login == 'dependabot[bot]'
         ) || (
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request &&
@@ -128,10 +139,14 @@ jobs:
           MODEL: ${{ inputs.model }}
           LEAD_MODEL: ${{ inputs.lead-model }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           missing=()
+          use_wif=false
 
           check_model_key() {
             local selected_model="$1"
@@ -140,7 +155,27 @@ jobs:
                 [ -n "$GEMINI_API_KEY" ] || missing+=("GEMINI_API_KEY")
                 ;;
               claude-*|anthropic/*)
-                [ -n "$ANTHROPIC_API_KEY" ] || missing+=("ANTHROPIC_API_KEY")
+                if [ -n "$ANTHROPIC_FEDERATION_RULE_ID" ] && [ -n "$ANTHROPIC_ORGANIZATION_ID" ] && [ -n "$ANTHROPIC_SERVICE_ACCOUNT_ID" ] && [ -n "$ANTHROPIC_WORKSPACE_ID" ]; then
+                  use_wif=true
+                else
+                  # Name only the unset variables (never their values) so a
+                  # partially configured caller knows exactly what to add.
+                  local unset_vars=() var_name
+                  for var_name in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID; do
+                    [ -n "${!var_name}" ] || unset_vars+=("$var_name")
+                  done
+                  local note="static API keys are disabled"
+                  [ "${#unset_vars[@]}" -eq 4 ] || note="partial configuration is invalid; $note"
+                  local joined
+                  printf -v joined '%s, ' "${unset_vars[@]}"
+                  local entry="${joined%, } (Anthropic federation; $note)"
+                  # model and lead-model may both be Claude: report once.
+                  local existing
+                  for existing in "${missing[@]}"; do
+                    [ "$existing" != "$entry" ] || return 0
+                  done
+                  missing+=("$entry")
+                fi
                 ;;
               gpt-*|o[0-9]-*|openai/*)
                 [ -n "$OPENAI_API_KEY" ] || missing+=("OPENAI_API_KEY")
@@ -153,6 +188,7 @@ jobs:
             check_model_key "$LEAD_MODEL"
           fi
 
+          echo "use_wif=$use_wif" >> "$GITHUB_OUTPUT"
           if [ "${#missing[@]}" -eq 0 ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
           else
@@ -249,21 +285,60 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
 
+      # Anthropic workload identity federation: trade this run's GitHub OIDC
+      # token for a short-lived Anthropic access token (sk-ant-oat...), which
+      # LiteLLM sends as a Bearer credential. Prefer federation whenever all four
+      # all four federation variables are configured; static Anthropic API keys are disabled.
+      # A failed exchange stops the job.
+      - name: Exchange GitHub OIDC token for Anthropic access token
+        id: wif
+        if: steps.provider.outputs.has_key == 'true' && steps.provider.outputs.use_wif == 'true'
+        shell: bash
+        env:
+          FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::No GitHub OIDC token is available. Anthropic reviews require workload identity federation and the calling workflow must grant 'id-token: write'."
+            exit 1
+          fi
+          JWT="$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r .value)"
+          echo "::add-mask::$JWT"
+          # Non-secret claims only, so a federation-rule mismatch is diagnosable.
+          echo "OIDC claims: $(cut -d. -f2 <<<"$JWT" | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{iss,sub,aud,repository,repository_owner,ref,event_name}' 2>/dev/null || echo unreadable)"
+          BODY="$(mktemp)"
+          CODE="$(jq -n --arg jwt "$JWT" --arg rule "$FEDERATION_RULE_ID"               --arg org "$ORGANIZATION_ID" --arg sa "$SERVICE_ACCOUNT_ID" --arg ws "$WORKSPACE_ID"               '{grant_type:"urn:ietf:params:oauth:grant-type:jwt-bearer",assertion:$jwt,
+                federation_rule_id:$rule,organization_id:$org,service_account_id:$sa,workspace_id:$ws}'             | curl -sS -o "$BODY" -w '%{http_code}' https://api.anthropic.com/v1/oauth/token                 -H "content-type: application/json" --data @-)"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Anthropic token exchange failed: HTTP $CODE: $(head -c 600 "$BODY")"
+            exit 1
+          fi
+          TOKEN="$(jq -r .access_token "$BODY")"
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
       # Pin the composite action independently from this reusable workflow.
       # Update this one reference when a reviewed Vigil implementation lands.
       #
-      # NOTE: the `force` and `reason` inputs below were added alongside
-      # F2iLLC/vigil#49, and `context-provider` / `context-label` /
-      # `context-token` alongside F2iLLC/vigil#47; none of them exist at the
-      # pinned SHA. GitHub treats unknown composite-action inputs as a
-      # warning, not an error, so this is safe — but the on-demand
-      # '/vigil review' fix and the external context seam both stay INERT
-      # until this pin is advanced to a commit that contains them. The fork
-      # gate above still evaluates either way, so advancing the pin cannot
-      # quietly expose a provider to a fork PR.
-      - uses: F2iLLC/vigil@ce4df1c9c7cf6dc126fe1f04a4cc02c581e8823e
+      # NOTE: this pin does not follow `v1`, so it must be advanced by hand
+      # whenever a fix that matters to reviews lands (F2iLLC/vigil#88). It
+      # sat at 450757fc for a week after the diff-size guard (#127/#128)
+      # merged, so consumers calling this workflow at a post-guard SHA still
+      # ran guard-less code and a 3.2 MB PR (lunaos-home#363) overflowed the
+      # model's context window. tests/test_reusable_workflow_pin_contract.py
+      # now fails if the pin lacks src/vigil/diff_guard.py. The fork gate
+      # above still evaluates regardless, so advancing the pin cannot quietly
+      # expose a provider to a fork PR.
+      # Whether this reusable workflow remains a supported adoption path at
+      # all — versus consumers calling the composite action directly at
+      # `@v1` the way every current consumer does — is an open owner
+      # decision tracked in F2iLLC/vigil#88; this comment does not decide it.
+      - uses: F2iLLC/vigil@c8163697789cc1bec2073936d247aafd72f834a5
         if: steps.provider.outputs.has_key == 'true'
-        continue-on-error: ${{ inputs.advisory }}
+        continue-on-error: ${{ inputs.advisory == true }}
         with:
           pr-url: ${{ steps.pr.outputs.url }}
           force: ${{ steps.pr.outputs.force }}
@@ -277,11 +352,15 @@ jobs:
           context-label: ${{ steps.context.outputs.label }}
           context-token: ${{ steps.context.outputs.allowed == 'true' && secrets.VIGIL_CONTEXT_TOKEN || '' }}
           gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
-          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic-api-key: ${{ steps.wif.outputs.token }}
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           github-token: ${{ secrets.VIGIL_REVIEW_TOKEN || github.token }}
 
   dismiss:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     runs-on: ${{ fromJSON(inputs.runner-json) }}
     timeout-minutes: 10
     if: >-
@@ -343,13 +422,17 @@ jobs:
         run: |
           echo "url=${{ github.event.pull_request.html_url || github.event.issue.pull_request.html_url }}" >> "$GITHUB_OUTPUT"
 
-      - uses: F2iLLC/vigil@ce4df1c9c7cf6dc126fe1f04a4cc02c581e8823e
+      - uses: F2iLLC/vigil@c8163697789cc1bec2073936d247aafd72f834a5
         continue-on-error: ${{ inputs.advisory }}
         with:
           pr-url: ${{ steps.pr.outputs.url }}
           command: dismiss-resolved
 
   resolve-addressed:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
     runs-on: ${{ fromJSON(inputs.runner-json) }}
     timeout-minutes: 10
     if: >-
@@ -360,7 +443,7 @@ jobs:
       github.event.action == 'synchronize' &&
       github.event.pull_request.draft == false
     steps:
-      - uses: F2iLLC/vigil@ce4df1c9c7cf6dc126fe1f04a4cc02c581e8823e
+      - uses: F2iLLC/vigil@c8163697789cc1bec2073936d247aafd72f834a5
         continue-on-error: ${{ inputs.advisory }}
         with:
           command: resolve-addressed

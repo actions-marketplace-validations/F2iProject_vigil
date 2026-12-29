@@ -22,14 +22,18 @@ from .comment_manager import (
     resolve_addressed_threads,
     resolve_dismissed_threads,
     resolve_vigil_threads_on_approval,
+    ThreadResolutionError,
 )
 from .decision_log import clear_decisions, get_decisions, remove_decision
 from .diff_parser import commentable_lines, parse_diff
+from .diff_guard import prepare_diff
+from .finding_validation import validate_findings_against_head
 from .github import (
     get_changed_files_between_commits,
     get_pr_data,
     is_ancestor_commit,
     parse_pr_url,
+    post_diff_limit_comment,
 )
 from .github_review import post_review, react, remove_reaction
 from .issue_manager import create_issues_for_observations
@@ -142,6 +146,40 @@ def _print_summary_stats(result: ReviewResult):
     console.print(f"\n[dim]{approvals}/{total} specialists approved{not_run_note} · {total_findings} findings · {total_obs} observations[/dim]")
 
 
+def _validate_observations_against_head(
+    result: ReviewResult,
+    owner: str,
+    repo: str,
+    token: str,
+    diff: str,
+) -> list:
+    """Drop observations the reviewed head positively contradicts (#106).
+
+    ``post_review`` already runs this #74 check on blocking findings, but
+    only over ``specialist_verdicts[].findings`` / ``lead_findings`` — a P2/P3
+    finding routed to ``result.observations`` by the P-scale (#102) never
+    reaches it. Worse, ``create_issues_for_observations`` runs *before*
+    ``post_review`` at all, so nothing checked a filed observation against
+    head before it was persisted as a standing issue. This runs the same
+    check over ``result.observations`` first, and mutates ``result`` in place
+    (identity-preserving, so ``observation_sources``/``observation_consensus``
+    lookups by ``id()`` still resolve) so both issue creation and the review
+    body it feeds see the same filtered set.
+
+    Returns the list of ``SuppressedFinding`` withheld, for the caller to log.
+    """
+    if not result.observations or not result.commit_sha:
+        return []
+    diff_files = list(commentable_lines(diff)) if diff else None
+    supported, suppressed = validate_findings_against_head(
+        result.observations, owner, repo, result.commit_sha, token,
+        diff_files=diff_files,
+    )
+    if suppressed:
+        result.observations = supported
+    return suppressed
+
+
 def _rereview_reasons(
     *,
     forced: bool,
@@ -251,6 +289,55 @@ def review(
         console.print(f"[red]Error fetching PR:[/red] {e}")
         raise typer.Exit(1)
 
+    # Bound the complete PR context before fetching thread history, reacting,
+    # routing specialists, or making any model call (F2iLLC/vigil#127).
+    try:
+        prepared_diff = prepare_diff(pr_data["diff"])
+    except ValueError as e:
+        print(f"::error title=Vigil diff guard configuration::{e}")
+        raise typer.Exit(1)
+    after_excludes = prepared_diff.filtered_bytes
+    console.print(
+        f"[dim]Diff guard: {prepared_diff.original_bytes:,} bytes before excludes, "
+        f"{after_excludes:,} after excludes, {prepared_diff.prepared_bytes:,} sent "
+        f"(about {prepared_diff.estimated_tokens:,} diff tokens); "
+        f"limits {prepared_diff.max_diff_bytes:,} total / "
+        f"{prepared_diff.max_file_bytes:,} per file[/dim]"
+    )
+    if prepared_diff.excluded_files:
+        console.print(
+            f"[dim]Excluded {len(prepared_diff.excluded_files)} generated file(s): "
+            f"{', '.join(prepared_diff.excluded_files[:8])}"
+            f"{' …' if len(prepared_diff.excluded_files) > 8 else ''}[/dim]"
+        )
+    if prepared_diff.stubbed_files:
+        console.print(
+            f"[dim]Stubbed {len(prepared_diff.stubbed_files)} oversized file diff(s)[/dim]"
+        )
+    if prepared_diff.over_limit:
+        message = (
+            "NO REVIEW WAS POSTED for this PR. Vigil stopped before any model call because "
+            f"the filtered diff measures {prepared_diff.filtered_bytes:,} bytes "
+            "before per-file stubs, above the "
+            f"{prepared_diff.max_diff_bytes:,}-byte limit. Add generated paths to "
+            "`.vigil/ignore`, adjust `max-diff-bytes` / `VIGIL_MAX_DIFF_BYTES` for this "
+            "repository, or split the PR."
+        )
+        print(f"::error title=Vigil diff exceeds configured limit::{message}")
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            try:
+                with open(summary_path, "a", encoding="utf-8") as summary:
+                    summary.write("\n### :rotating_light: Vigil did not review this PR\n\n")
+                    summary.write(message + "\n")
+            except OSError:
+                pass
+        if post:
+            posted = post_diff_limit_comment(owner, repo, pr_number, token, message)
+            if not posted:
+                console.print("[yellow]Could not post the diff-limit PR comment (best effort)[/yellow]")
+        raise typer.Exit(1)
+
     console.print(f"[bold]{pr_data['title']}[/bold]")
     console.print(
         f"[dim]{pr_data['author']} · "
@@ -282,7 +369,7 @@ def review(
     outstanding_blocks: list[dict] = []
     settled_verdict_at_head = True
     existing_comments: list[dict] = []
-    review_diff_text = pr_data["diff"]
+    review_diff_text = prepared_diff.diff
 
     if post:
         try:
@@ -306,6 +393,9 @@ def review(
             dismissed = resolve_dismissed_threads(owner, repo, pr_number, token)
             if dismissed:
                 console.print(f"[dim]Resolved {dismissed} dismissed thread(s)[/dim]")
+        except ThreadResolutionError as e:
+            dismissed = len(e.resolved)
+            _warn_thread_resolution(e, "dismissed")
         except Exception as e:
             console.print(f"[dim yellow]Could not resolve dismissed threads: {e}[/dim yellow]")
 
@@ -356,9 +446,13 @@ def review(
                 incremental_lines = commentable_lines(pr_data["diff"])
                 changed_set = set(changed_files)
                 changed_line_map = {f: lines for f, lines in incremental_lines.items() if f in changed_set}
-                resolved = resolve_addressed_threads(
-                    owner, repo, pr_number, token, changed_line_map,
-                )
+                try:
+                    resolved = resolve_addressed_threads(
+                        owner, repo, pr_number, token, changed_line_map,
+                    )
+                except ThreadResolutionError as e:
+                    resolved = len(e.resolved)
+                    _warn_thread_resolution(e, "addressed")
                 if resolved:
                     console.print(f"[dim]Auto-resolved {resolved} outdated thread(s)[/dim]")
 
@@ -367,13 +461,13 @@ def review(
             # The full diff is against the base branch (e.g., main), so it includes
             # all changes from all commits, which is what we want. This holds for
             # every re-review path above, including the no-new-commits ones.
-            review_diff_text = pr_data["diff"]
+            review_diff_text = prepared_diff.diff
 
         except typer.Exit:
             raise
         except Exception as e:
             console.print(f"[dim yellow]Incremental diff failed (force-push?), falling back to full review: {e}[/dim yellow]")
-            review_diff_text = pr_data["diff"]
+            review_diff_text = prepared_diff.diff
 
         # Fetch existing comments for deduplication (incl. resolved threads)
         try:
@@ -452,6 +546,19 @@ def review(
 
         # Create issues for observations before posting the review
         observation_issues: list[tuple[Finding, str]] | None = None
+        if result.observations:
+            try:
+                suppressed_observations = _validate_observations_against_head(
+                    result, owner, repo, token, pr_data.get("diff", ""),
+                )
+                if suppressed_observations:
+                    console.print(
+                        f"[dim yellow]Withheld {len(suppressed_observations)} observation(s) "
+                        "not supported at head[/dim yellow]"
+                    )
+            except Exception as e:  # noqa: BLE001 — validation never blocks filing
+                console.print(f"[dim yellow]Observation validation failed: {e}[/dim yellow]")
+
         if result.observations:
             console.print(f"[dim]Creating issues for {len(result.observations)} observation(s)...[/dim]")
             try:
@@ -540,6 +647,8 @@ def review(
                             f"[dim]Resolved {thread_count} open Vigil thread(s) "
                             f"cleared by the approval at {head_sha[:7]}[/dim]"
                         )
+                except ThreadResolutionError as e:
+                    _warn_thread_resolution(e, "open Vigil")
                 # Belt and braces again: this cleanup must never be able to
                 # fail a review that has already posted.
                 except Exception as e:
@@ -579,7 +688,11 @@ def dismiss_resolved(
         raise typer.Exit(1)
 
     owner, repo, pr_number = parse_pr_url(pr_url)
-    count = resolve_dismissed_threads(owner, repo, pr_number, token)
+    try:
+        count = resolve_dismissed_threads(owner, repo, pr_number, token)
+    except ThreadResolutionError as e:
+        _warn_thread_resolution(e, "dismissed")
+        count = len(e.resolved)
     console.print(f"[dim]Resolved {count} dismissed thread(s)[/dim]")
 
 
@@ -616,7 +729,10 @@ def resolve_addressed(
 
     console.print(f"[dim]Last Vigil review at {last_sha[:7]}, head is {pr_data['head_sha'][:7]}[/dim]")
 
-    dismissed = resolve_dismissed_threads(owner, repo, pr_number, token)
+    try:
+        dismissed = resolve_dismissed_threads(owner, repo, pr_number, token)
+    except ThreadResolutionError as e:
+        _fail_thread_resolution(e, "dismissed")
     if dismissed:
         console.print(f"[dim]Resolved {dismissed} dismissed thread(s)[/dim]")
 
@@ -655,8 +771,36 @@ def resolve_addressed(
     changed_set = set(changed_files)
     changed_line_map = {f: lines for f, lines in incremental_lines.items() if f in changed_set}
 
-    count = resolve_addressed_threads(owner, repo, pr_number, token, changed_line_map)
+    try:
+        count = resolve_addressed_threads(owner, repo, pr_number, token, changed_line_map)
+    except ThreadResolutionError as e:
+        _fail_thread_resolution(e, "addressed")
     console.print(f"[dim]Auto-resolved {count} addressed thread(s)[/dim]")
+
+
+def _thread_error_detail(e: "ThreadResolutionError") -> str:
+    errs = "; ".join(
+        f"{(x.get('type') or 'ERROR')}: {x.get('message', '')}" if isinstance(x, dict) else str(x)
+        for x in e.errors
+    ) or "no GraphQL error detail"
+    detail = f"{e.message} — {errs}"
+    if e.failed:
+        detail += f" (unresolved: {', '.join(e.failed)})"
+    return detail
+
+
+def _warn_thread_resolution(e: "ThreadResolutionError", kind: str) -> None:
+    """Visible warning for review-path callers; the review continues (#158)."""
+    if e.resolved:
+        console.print(f"[dim]Resolved {len(e.resolved)} {kind} thread(s)[/dim]")
+    console.print(f"[yellow]Warning:[/yellow] {_thread_error_detail(e)}", markup=True)
+
+
+def _fail_thread_resolution(e: "ThreadResolutionError", kind: str) -> None:
+    """Fail closed for resolve-addressed: report, then exit non-zero (#158)."""
+    console.print(f"[dim]Resolved {len(e.resolved)} {kind} thread(s) before the failure[/dim]")
+    console.print(f"[red]Error:[/red] {_thread_error_detail(e)}")
+    raise typer.Exit(1)
 
 @app.command()
 def serve(

@@ -6,6 +6,30 @@ from urllib.parse import quote
 import httpx
 
 
+DIFF_LIMIT_COMMENT_MARKER = "<!-- vigil-did-not-run -->"
+
+
+def post_diff_limit_comment(owner: str, repo: str, pr_number: int, token: str, body: str) -> bool:
+    """Post one explanatory issue comment when the diff exceeds the safe cap."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
+    try:
+        with httpx.Client(timeout=10) as client:
+            response = client.get(url, headers=headers, params={"per_page": 100})
+            response.raise_for_status()
+            if any(DIFF_LIMIT_COMMENT_MARKER in item.get("body", "") for item in response.json()):
+                return True
+            response = client.post(url, headers=headers, json={"body": f"{body}\n\n{DIFF_LIMIT_COMMENT_MARKER}"})
+            response.raise_for_status()
+            return True
+    except Exception:
+        return False
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int]:
     """Extract owner, repo, pr_number from a GitHub PR URL."""
     match = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", url)
@@ -187,6 +211,32 @@ def get_file_content_at_commit(
             return None
         resp.raise_for_status()
         return resp.text
+
+
+def get_default_branch(owner: str, repo: str, token: str) -> str:
+    """Return the repository's default branch name.
+
+    Raises on any failure, so a caller can tell "this repository calls its
+    default branch `main`" apart from "GitHub would not say". That distinction
+    matters wherever absence from the default branch is treated as evidence
+    (F2iLLC/vigil#97): a successful answer here also proves the token can read
+    this repository at all, which is what makes a later 404 from
+    ``get_file_content_at_commit`` attributable to the *path* rather than to
+    the credentials — the same corroboration ``commit_is_readable`` provides
+    for the head-content guard.
+    """
+    headers = {
+        "Accept": "application/vnd.github.v3+json",
+        "Authorization": f"Bearer {token}",
+    }
+    url = f"https://api.github.com/repos/{owner}/{repo}"
+    # Redirects are followed for the same reason as the probes above and
+    # below: a renamed repository answers 301, and an unfollowed 301 reaches
+    # ``raise_for_status`` as an error.
+    with httpx.Client(follow_redirects=True) as client:
+        resp = client.get(url, headers=headers, timeout=30)
+        resp.raise_for_status()
+        return resp.json().get("default_branch") or ""
 
 
 def commit_is_readable(owner: str, repo: str, sha: str, token: str) -> bool:

@@ -211,3 +211,179 @@ def test_readme_documents_the_fork_constraint_for_external_context():
     # promises of this seam, not incidental prose.
     assert "VIGIL_CONTEXT_TOKEN" in README
     assert "Fails open" in README
+
+
+# --- F2iLLC/vigil#90 (why Vigil PR Review stays off) ----------------------
+
+
+def _caller_prose(caller: str | None = None) -> str:
+    """vigil.yml's comment prose, unwrapped.
+
+    The record this file guards lives in YAML comments, so its sentences are
+    broken by line wrapping: "for cost" can end one line with "control:"
+    starting the next. Strip the leading comment marker and collapse
+    whitespace so the assertions below match the recorded *meaning*:
+    re-flowing the comment is free, deleting it is not.
+    Inline references such as ``#90`` survive, only the leading marker goes.
+    """
+    text = CALLER if caller is None else caller
+    unmarked = (re.sub(r"^\s*#\s?", "", line) for line in text.splitlines())
+    return re.sub(r"\s+", " ", " ".join(unmarked))
+
+
+def test_caller_workflow_keeps_the_2026_09_27_skip_history():
+    # The switch this record governs.
+    assert "VIGIL_SKIP" in CALLER
+
+    # #69 asked for the switch to be re-enabled *or* the reason it was off
+    # recorded, and was closed with neither done. The 2026-09-27 record is now
+    # superseded history (see the current-state test below) but is kept. The record is the deliverable,
+    # so pin its substance rather than its citation: the assertion above is not
+    # load-bearing (the pre-existing kill-switch prose already supplies
+    # "VIGIL_SKIP"), and a citation alone would let a bare "# See #90" pass
+    # while the rationale disappeared. Each phrase below is one fact the record
+    # exists to carry. The dated "commits behind" snapshot is deliberately
+    # absent — it drifts by design and must not be frozen by a test.
+    prose = _caller_prose()
+    for phrase, fact in (
+        ("#90", "the triage that ruled it"),
+        ("disabled_manually", "the GitHub state being explained"),
+        ("2026-03-14", "the last run; March's reason was never recorded"),
+        ("cost control", "why VIGIL_SKIP=true fleet-wide"),
+        ("#88", "precondition (a): the stale reusable-vigil.yml SHA pin"),
+        ("ci-general", "precondition (b): the unverified self-hosted runner"),
+        ("owner decision", "who may reverse it"),
+    ):
+        assert phrase in prose, (
+            f"vigil.yml must keep {phrase!r} in the dated 2026-09-27 "
+            f"history ({fact})"
+        )
+
+
+CURRENT_STATE_MARKER = "Current state (observed 2026-11-20)"
+
+
+def _assert_caller_records_current_state(caller: str) -> None:
+    """The record must carry the observed current state after a marker, with
+    ``disabled_manually`` confined to the history before it."""
+    prose = _caller_prose(caller)
+    assert CURRENT_STATE_MARKER in prose, (
+        f"vigil.yml must carry a dated {CURRENT_STATE_MARKER!r} paragraph"
+    )
+    history, current = prose.split(CURRENT_STATE_MARKER, 1)
+    assert "superseded" in history, "the 2026-09-27 record must be marked superseded"
+    assert "disabled_manually" in history
+    assert "disabled_manually" not in current, (
+        "disabled_manually is history, never the current state"
+    )
+    assert "`active`" in current, "current state must say the workflow is active"
+    assert "not recorded in-tree" in current, (
+        "current state must say the re-enable reason is not recorded"
+    )
+
+
+def test_caller_workflow_records_current_state():
+    _assert_caller_records_current_state(CALLER)
+
+
+def _readme_section(heading: str, readme: str | None = None) -> str:
+    """Return README text under ``heading`` up to the next same-or-higher heading,
+    ignoring ``#`` lines inside fenced code blocks.
+
+    ``readme`` defaults to this repository's README; passing other text lets a
+    caller point the same slicing logic at a copy (used to prove these
+    assertions can fail).
+    """
+    level = len(heading.split(" ", 1)[0])
+    lines = (README if readme is None else readme).splitlines()
+    start = lines.index(heading) + 1
+    in_fence = False
+    for end in range(start, len(lines)):
+        line = lines[end]
+        if line.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and re.match(rf"#{{1,{level}}} ", line):
+            break
+    else:
+        end = len(lines)
+    return "\n".join(lines[start:end])
+
+
+def test_reusable_workflow_anthropic_federation_is_required_not_optional():
+    section = _readme_section("### Central reusable workflow")
+    paragraph = next(
+        para
+        for para in section.split("\n\n")
+        if para.startswith("**") and "federation" in para
+    )
+
+    assert "(optional)" not in paragraph
+    assert "instead of an `ANTHROPIC_API_KEY` secret" not in paragraph
+    assert "static key" not in paragraph or "not accepted" in paragraph
+    assert not re.search(r"static key[^.]*need no change", paragraph)
+    assert "requires workload identity federation" in paragraph
+    assert "`ANTHROPIC_API_KEY` is not accepted" in paragraph
+    assert re.search(
+        r"only when `model` or `lead-model` is a `claude-\*` or `anthropic/\*` model",
+        paragraph,
+    )
+    for var in (
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_ORGANIZATION_ID",
+        "ANTHROPIC_SERVICE_ACCOUNT_ID",
+        "ANTHROPIC_WORKSPACE_ID",
+    ):
+        assert var in paragraph
+
+
+ANTHROPIC_FEDERATION_VARIABLES = (
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_WORKSPACE_ID",
+)
+
+
+def _check_reusable_credential_table(readme: str | None = None) -> None:
+    """Assert the reusable-workflow credential table's Claude contract.
+
+    Factored out of the test so the same logic can be pointed at a modified
+    copy of the README to prove it fails.
+    """
+    section = _readme_section("### Central reusable workflow", readme)
+    rows = [line for line in section.splitlines() if line.startswith("| `")]
+    assert not any(row.startswith("| `ANTHROPIC_API_KEY`") for row in rows)
+    claude_rows = [row for row in rows if "`claude-*`" in row]
+    assert claude_rows, "the credential table must keep a Claude row"
+    for row in claude_rows:
+        for var in ANTHROPIC_FEDERATION_VARIABLES:
+            assert var in row, (
+                f"the Claude credential-table row must name {var} — a partial "
+                "set is an error in reusable-vigil.yml"
+            )
+
+
+def test_reusable_workflow_secrets_table_does_not_require_anthropic_api_key():
+    _check_reusable_credential_table()
+
+
+def test_reusable_workflow_credential_table_intro_names_actions_variables():
+    """The sentence introducing the table must not call every row a secret:
+    the Claude row lists Actions variables, not secrets (F2iLLC/vigil#145)."""
+    section = _readme_section("### Central reusable workflow")
+    intro = next(
+        line
+        for line in section.splitlines()
+        if line.startswith("Set these ") and line.rstrip().endswith(":")
+    )
+    assert "secrets" in intro
+    assert "Actions variables" in intro, (
+        "the table intro must say it also lists Actions variables, since the "
+        f"Claude row's four ANTHROPIC_* values are variables: {intro!r}"
+    )
+
+
+def test_composite_action_still_documents_static_anthropic_key():
+    section = _readme_section("### Direct composite-action use")
+    assert "| `anthropic-api-key` |" in section
+    assert "anthropic-api-key" in ACTION_YAML["inputs"]

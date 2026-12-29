@@ -5,7 +5,7 @@ AI-powered, model-agnostic pull-request review with domain-specialist teams.
 Vigil routes a PR diff to focused reviewers, asks a lead reviewer to synthesize their verdicts, posts actionable findings on the relevant diff lines, and can track non-blocking follow-up work as GitHub issues.
 
 > [!IMPORTANT]
-> This README documents `main`. The `v1` action tag is a **moving major alias**, repointed only by an explicit release — see [Releases and version pinning](#releases-and-version-pinning) — so it can lag `main` by one or more merged changes. The `Tag drift check` workflow reports the current gap on a schedule. If you need exactly the behaviour documented here, pin the commit shown in the reusable workflow rather than `@v1`.
+> This README documents `main`. The `v1` action tag is a **moving major alias**, repointed only by an explicit release — see [Releases and version pinning](#releases-and-version-pinning) — so it can lag `main` by one or more merged changes. The `Tag drift check` workflow reports the current gap on a schedule. `v1` is the current recommended pin. The commit pinned inside the reusable workflow (`.github/workflows/reusable-vigil.yml`) is **not** a way to get `main`'s behaviour — that pin is independent and can lag, and currently does lag, behind `v1` itself (see [Central reusable workflow](#central-reusable-workflow)). If you need exactly the behaviour documented here, pin an explicit `main` commit SHA yourself.
 
 ## How it works
 
@@ -32,10 +32,10 @@ Each specialist receives only the files relevant to its domain. Security skips d
 - **Seven default specialists plus a lead**, with an eight-specialist enterprise profile for regulated systems.
 - **Inline findings on blocking verdicts only**, relocated to a valid changed line when the model cites an un-commentable location. An approving review reports its findings in the review body, so it never opens a thread it does not intend to block on.
 - **Actionable observation gate** that rejects model-generated praise or notes without a concrete follow-up action.
-- **Automatic issue tracking** for non-blocking observations, with severity-matched priority labels and open-issue deduplication.
+- **Automatic issue tracking** for non-blocking observations, with severity-matched priority labels, cross-specialist merging by cited location, and open-issue deduplication.
 - **PR conversation context** so specialists and the lead can check claims against top-level comments and prior review bodies.
 - **No documentation exemption** — Markdown and text changes get the same specialist and lead review as code.
-- **Cross-specialist consensus** that merges duplicate findings into one comment with specialist attribution.
+- **Cross-specialist consensus** that merges duplicate findings into one comment, and observations citing the same location into one issue that quotes every specialist that raised it.
 - **Cross-round deduplication** against active and resolved Vigil comments.
 - **Defensive output handling** that validates structured model responses and sanitizes model-generated Markdown before posting.
 - **Decision log** that suppresses acknowledged, accepted, wontfix, or false-positive patterns.
@@ -235,6 +235,14 @@ thread body; threads opened by people are never touched. The other lifecycle
 paths still apply: a resolution reply (`vigil dismiss-resolved`), or the cited
 code changing (`vigil resolve-addressed`).
 
+`vigil resolve-addressed` fails closed: if GitHub refuses to resolve a thread,
+the command prints the GraphQL error and the unresolved thread IDs and exits
+non-zero instead of reporting `Auto-resolved 0`. On this repository, with the
+job capped at `contents: read`, `pull-requests: write`, `issues: write` (#116),
+GitHub answered `resolveReviewThread` with `FORBIDDEN: Resource not accessible
+by integration` (run 44528494711). Whether to widen that cap is an owner
+decision (Refs F2iLLC/vigil#158).
+
 ### Documentation PRs
 
 Documentation PRs are reviewed like any other diff. There is no fast path and no auto-approval.
@@ -281,6 +289,19 @@ Contract:
 
 When multiple specialists report the same file/category/message concern at overlapping lines, Vigil emits one finding and includes a consensus table showing which specialists raised it and their verdicts.
 
+## Priority scale (P0–P4)
+
+Every finding is scored on the F2iLLC P-scale (owner ruling 2026-09-18; the fleet definition lives in LunaOS `skills/address-comments/PRIORITY.md`). Vigil derives the score from severity and renders it on every surface — the review body, inline comments, the `vigil-meta` JSON (`"priority"`), and issue headings:
+
+| Severity | Score | Disposition |
+| --- | --- | --- |
+| `critical` | **P0** | Fixed in the surfacing PR; blocks. |
+| `high` | **P1** | Fixed in the surfacing PR; blocks. |
+| `medium` | **P2** | Filed as a `Medium Priority` issue; does **not** block. |
+| `low` | **P3** | Filed as a `Low Priority` issue; does **not** block. |
+
+A `medium`/`low` *finding* — from a specialist or from the lead — is therefore re-routed to observations before posting, so it becomes a labelled issue instead of an inline blocking thread, and a `REQUEST_CHANGES` that rested only on such findings becomes `APPROVE`. A blocking verdict that names no finding at all is left standing (fail closed). Vigil has no P4 tier: an observation not worth an issue is dropped by the persona prompt's signal-to-noise rules rather than recorded.
+
 ## Observations and automatic issues
 
 With `--post`, non-blocking observations can become GitHub issues:
@@ -288,7 +309,8 @@ With `--post`, non-blocking observations can become GitHub issues:
 1. Model-generated observations must include a concrete, non-null suggestion. Compliments, descriptions, and no-action notes are discarded.
 2. Vigil ensures a priority label exists for the observation severity: `Critical Priority`, `High Priority`, `Medium Priority`, or `Low Priority`.
 3. Open Vigil-created issues are checked for the same file and a sufficiently similar message before a new issue is created.
-4. The final review links each tracked observation to its issue.
+4. An observation whose cited path does not exist on the repository's default branch is filed with that stated in the issue body, naming the PR whose branch the code is on. Observations are made against a PR branch but filed into the repository's backlog, so without this an issue about code that has not shipped is indistinguishable from one about code that has ([F2iLLC/vigil#97](https://github.com/F2iLLC/vigil/issues/97)). The check answers only on positive evidence: if the default branch or the path cannot be resolved, the issue is filed with no such claim.
+5. The final review links each tracked observation to its issue.
 
 Security is non-blocking in both built-in profiles. Its findings become observations and do not change the overall review decision, but they can still be tracked and alerted.
 
@@ -322,6 +344,16 @@ Do not symlink workflow files across repositories. A Git symlink to a path outsi
 
 Use the reusable workflow instead. Each repository keeps this small caller:
 
+> [!NOTE]
+> `.github/workflows/reusable-vigil.yml` pins the composite action itself at a
+> fixed commit SHA that does **not** follow `@v1`. That pin is currently
+> stale relative to `v1`/`main`. Every current consumer instead calls the
+> composite action directly at `@v1` (see
+> [Direct composite-action use](#direct-composite-action-use)); none currently
+> calls this reusable workflow. Whether the reusable workflow remains a
+> supported adoption path going forward is an open decision tracked in
+> [F2iLLC/vigil#88](https://github.com/F2iLLC/vigil/issues/88).
+
 ```yaml
 # .github/workflows/vigil.yml
 name: Vigil PR Review
@@ -348,6 +380,20 @@ jobs:
     secrets: inherit
 ```
 
+**Claude models require workload identity federation.** The reusable workflow
+uses federation only when `model` or `lead-model` is a `claude-*` or `anthropic/*` model.
+For those models it requires workload identity federation: add
+`id-token: write` to the caller's `permissions:` and set all four Actions
+variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
+`ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` (repo or org
+level). A partial set is an error, and a static `ANTHROPIC_API_KEY` is not accepted
+by the reusable workflow. The workflow exchanges the run's GitHub OIDC token for a
+short-lived Anthropic token. To review with Claude, also pass the model under
+`with:` (for example `model: claude-sonnet-5-5`). Gemini and OpenAI callers
+need no change and are not asked for `id-token`. A federation rule must trust
+`repo:<owner>/*` and must not restrict `event_name` to `push`, since reviews run
+on `pull_request` and `issue_comment`.
+
 The caller follows `main` so reviewed workflow fixes propagate to every consumer without copying the full YAML. If immutable workflow provenance is more important than automatic propagation, replace `@main` with a full commit SHA and update that pin intentionally.
 
 The centralized workflow provides:
@@ -364,12 +410,12 @@ The centralized workflow provides:
 - an advisory mode that keeps provider or infrastructure outages from turning into red CI by default (see [Advisory mode and loud failure](#advisory-mode-and-loud-failure)); and
 - a loud-failure guard so an install/run failure is never silently reported as a passing review, even while advisory mode keeps it non-blocking.
 
-Set these repository or organization secrets:
+Set these repository or organization secrets and Actions variables — every row is a secret except the Claude row, whose four `ANTHROPIC_*` values are Actions variables:
 
-| Secret | Required when | Purpose |
+| Secret or variable | Required when | Purpose |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Using `gemini/*` | Specialist and lead model calls |
-| `ANTHROPIC_API_KEY` | Using `claude-*` or `anthropic/*` | Specialist or lead model calls |
+| `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`, `ANTHROPIC_WORKSPACE_ID` (Actions variables, not secrets) | `model` or `lead-model` is `claude-*` or `anthropic/*` | Workload identity federation for Claude calls; `ANTHROPIC_API_KEY` is not accepted here |
 | `OPENAI_API_KEY` | Using OpenAI models | Specialist or lead model calls |
 | `VIGIL_REVIEW_TOKEN` | Real approval events are required | Submit APPROVE/REQUEST_CHANGES as the reviewer identity |
 | `VIGIL_CONTEXT_TOKEN` | An [external context provider](#external-review-context) needs a credential | One opaque token forwarded to the provider; withheld on fork pull requests |
@@ -400,6 +446,9 @@ Available inputs:
 | `profile` | `default` | `default` or `enterprise` |
 | `force` | `false` | Review even when no files changed since the last review; the reusable workflow sets this for on-demand `/vigil review` |
 | `reason` | Empty | Why the review was requested; recorded in the run log |
+| `max-diff-bytes` | `204800` | Refuse the review before any model call when the filtered PR diff exceeds this byte limit |
+| `max-file-bytes` | `51200` | Replace a larger individual file diff with a one-line size stub in model context |
+| `diff-ignore` | Empty | Additional newline-separated glob patterns to exclude; default generated paths remain excluded |
 | `context-provider` | Empty | Command or `http(s)` endpoint supplying [external review context](#external-review-context). Never pass this on a fork pull request; the reusable workflow gates it off automatically, a direct caller must gate it itself |
 | `context-label` | Empty | Short label naming the external context source, shown to reviewers |
 | `context-token` | Empty | One opaque token for the external context provider (`VIGIL_CONTEXT_TOKEN` env for a command, `X-Vigil-Context-Token` header for HTTP). Fork-gated the same way |
@@ -415,6 +464,8 @@ Outputs:
 | `review-ran` | `true` / `false` | `false` when the venv install or the Run Vigil step did not complete successfully, meaning the requested command (review, dismiss-resolved, or resolve-addressed) never actually executed. A caller can check this explicitly to gate on a real completed review rather than on the job's (possibly advisory-wrapped) conclusion. |
 
 The action uses a suitable system Python 3.10+ when available and falls back to `actions/setup-python`. It installs Vigil into an isolated virtual environment under the runner temporary directory.
+
+Before any model call, Vigil excludes generated output (`dist`, `build`, minified files, built site `index.html`, evidence JSON, and lockfiles), applies additional patterns from `.vigil/ignore` in the caller repository and the `diff-ignore` action input, and logs original, filtered, and sent diff sizes with a rough estimate of diff tokens in the prompt. Diffs over `max-diff-bytes` stop with a hard workflow error and a best-effort explanatory PR comment; no review is posted. Individual files over `max-file-bytes` are represented by a size stub after the total diff limit is checked. The equivalent CLI environment variables are `VIGIL_MAX_DIFF_BYTES`, `VIGIL_MAX_FILE_BYTES`, and newline-separated `VIGIL_DIFF_IGNORE`.
 
 ### Advisory mode and loud failure
 
@@ -454,7 +505,10 @@ git tag -a v1.2.0 -m "Vigil v1.2.0" && git push origin v1.2.0
 Pushing the semver tag is the whole release. The workflow resolves `v1` from
 the tag's major component, runs the full test suite, checks `action.yml`
 inputs for consumer-breaking changes, waits for approval on the `release`
-environment, then force-moves and pushes the annotated `v1`.
+environment, then force-moves and pushes the annotated `v1`. That approval
+wait only actually gates anything if the `release` environment has required
+reviewers configured — see the guard note below and
+[F2iLLC/vigil#87](https://github.com/F2iLLC/vigil/issues/87).
 
 `workflow_dispatch` is the escape hatch for moving the alias without cutting a
 number. It defaults to **dry run**; untick it to actually publish.
@@ -596,7 +650,7 @@ src/vigil/
 |-- comment_manager.py         Conversation, thread, and resolution lifecycle
 |-- context_manager.py         Cross-round fingerprints and filtering
 |-- external_context.py       Pluggable external review-context provider
-|-- cross_specialist_dedup.py  Consensus merging and formatting
+|-- cross_specialist_dedup.py  Consensus merging (findings and observations) and formatting
 |-- issue_manager.py           Observation issue creation and deduplication
 |-- decision_log.py            SQLite-backed decision memory
 |-- alerts.py                  SMTP and LunaOS escalation delivery
@@ -614,7 +668,7 @@ The current pipeline:
 5. Route relevant hunks to each specialist sequentially.
 6. Filter known decisions and send optional specialist alerts.
 7. Run the lead reviewer with specialist results and conversation evidence.
-8. Merge duplicate cross-specialist findings into consensus findings.
+8. Merge duplicate cross-specialist findings into consensus findings, and cross-specialist observations citing the same location into consensus observations that name every specialist that raised them and carry each of their messages.
 9. Create deduplicated issues for non-blocking observations.
 10. Filter cross-round duplicates and post the review: findings inline on a blocking verdict, in the body as advisory notes otherwise, with fallbacks.
 
